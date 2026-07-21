@@ -129,6 +129,199 @@ private struct AppSettings {
     }
 }
 
+// MARK: - In-memory logger (ring buffer, capped at 1000 entries)
+
+private enum LogLevel: Int {
+    case info, warn, error
+
+    var label: String {
+        switch self {
+        case .info: return "INFO"
+        case .warn: return "WARN"
+        case .error: return "ERROR"
+        }
+    }
+
+    var color: NSColor {
+        switch self {
+        case .info: return .secondaryLabelColor
+        case .warn: return NSColor.systemOrange
+        case .error: return NSColor.systemRed
+        }
+    }
+}
+
+private struct LogEntry {
+    let timestamp: String
+    let level: LogLevel
+    let message: String
+}
+
+@MainActor
+private final class Logger {
+    static let shared = Logger()
+
+    private var entries: [LogEntry] = []
+    private let capacity = 1000
+    /// 日志窗口订阅追加事件；新增一条时回调。
+    var onAppend: ((LogEntry) -> Void)?
+    var onClear: (() -> Void)?
+
+    private let formatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss.SSS"
+        return f
+    }()
+
+    private init() {}
+
+    var snapshot: [LogEntry] { entries }
+
+    func log(_ level: LogLevel, _ message: String) {
+        let entry = LogEntry(timestamp: formatter.string(from: Date()), level: level, message: message)
+        entries.append(entry)
+        if entries.count > capacity {
+            entries.removeFirst(entries.count - capacity)
+        }
+        onAppend?(entry)
+    }
+
+    func info(_ message: String) { log(.info, message) }
+    func warn(_ message: String) { log(.warn, message) }
+    func error(_ message: String) { log(.error, message) }
+
+    func clear() {
+        entries.removeAll()
+        onClear?()
+    }
+}
+
+// MARK: - Logs window
+
+@MainActor
+private final class LogsWindowController: NSWindowController, NSWindowDelegate {
+    private let textView = NSTextView()
+    private let scrollView = NSScrollView()
+    /// 拼接好的富文本存储；每条日志追加一行并着色。
+    private let textStorage: NSTextStorage
+
+    init() {
+        textView.isEditable = false
+        textView.isSelectable = true
+        textView.drawsBackground = true
+        textView.backgroundColor = .textBackgroundColor
+        textView.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+        textView.minSize = NSSize(width: 0, height: 0)
+        textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        // 文本视图宽度跟随滚动视图，高度由内容撑开；超出则垂直滚动。
+        textView.autoresizingMask = [.width]
+        textView.isHorizontallyResizable = false
+        textView.isVerticallyResizable = true
+        textView.textContainer?.widthTracksTextView = true
+        textView.textContainer?.size = NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
+        textView.isRichText = true
+        textView.usesAdaptiveColorMappingForDarkAppearance = true
+
+        textStorage = textView.textStorage ?? NSTextStorage()
+        scrollView.documentView = textView
+        scrollView.hasVerticalScroller = true
+        scrollView.autohidesScrollers = false
+        scrollView.drawsBackground = false
+        scrollView.borderType = .noBorder
+        scrollView.translatesAutoresizingMaskIntoConstraints = false
+
+        let clearButton = NSButton(title: "Clear", target: nil, action: #selector(clear))
+        clearButton.bezelStyle = .rounded
+        clearButton.controlSize = .regular
+        clearButton.translatesAutoresizingMaskIntoConstraints = false
+        let buttonRow = NSStackView(views: [clearButton])
+        buttonRow.orientation = .horizontal
+        buttonRow.alignment = .centerY
+        buttonRow.distribution = .fill
+        buttonRow.translatesAutoresizingMaskIntoConstraints = false
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 560, height: 400),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "ProfitBar Logs"
+        window.isReleasedWhenClosed = false
+
+        super.init(window: window)
+        window.delegate = self
+        clearButton.target = self
+
+        guard let contentView = window.contentView else { return }
+        contentView.addSubview(scrollView)
+        contentView.addSubview(buttonRow)
+
+        NSLayoutConstraint.activate([
+            // 滚动视图：上下左右贴住 contentView，底部留出按钮行空间。
+            scrollView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 16),
+            scrollView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -16),
+            scrollView.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 16),
+            scrollView.bottomAnchor.constraint(equalTo: buttonRow.topAnchor, constant: -10),
+
+            // 按钮行：右下角，固定高度，内容宽度由按钮决定。
+            buttonRow.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -16),
+            buttonRow.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -14),
+            buttonRow.heightAnchor.constraint(equalToConstant: 24)
+        ])
+
+        // 灌入历史日志，再订阅增量追加。
+        rebuildText()
+        Logger.shared.onAppend = { [weak self] entry in
+            self?.append(entry)
+        }
+        Logger.shared.onClear = { [weak self] in
+            self?.rebuildText()
+        }
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    private func rebuildText() {
+        textStorage.beginEditing()
+        textStorage.deleteCharacters(in: NSRange(location: 0, length: textStorage.length))
+        for entry in Logger.shared.snapshot {
+            textStorage.append(attributeString(for: entry))
+        }
+        textStorage.endEditing()
+        scrollToBottom()
+    }
+
+    private func append(_ entry: LogEntry) {
+        textStorage.append(attributeString(for: entry))
+        scrollToBottom()
+    }
+
+    private func attributeString(for entry: LogEntry) -> NSAttributedString {
+        let line = "\(entry.timestamp)  \(entry.level.label)  \(entry.message)\n"
+        let attr = NSMutableAttributedString(string: line, attributes: [
+            .font: NSFont.monospacedSystemFont(ofSize: 11, weight: .regular),
+            .foregroundColor: entry.level.color
+        ])
+        return attr
+    }
+
+    private func scrollToBottom() {
+        let length = textStorage.length
+        textView.scrollRangeToVisible(NSRange(location: length, length: 0))
+    }
+
+    @objc private func clear() {
+        Logger.shared.clear()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        // 断开回调，避免对已关闭窗口的富文本操作。
+        Logger.shared.onAppend = nil
+        Logger.shared.onClear = nil
+    }
+}
+
 @MainActor
 private final class SettingsWindowController: NSWindowController {
     private let hostField = NSTextField()
@@ -143,7 +336,7 @@ private final class SettingsWindowController: NSWindowController {
         self.onSave = onSave
 
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 420, height: 440),
+            contentRect: NSRect(x: 0, y: 0, width: 480, height: 460),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
@@ -173,100 +366,134 @@ private final class SettingsWindowController: NSWindowController {
             return
         }
 
-        let titleLabel = NSTextField(labelWithString: "WebSocket")
-        titleLabel.font = NSFont.systemFont(ofSize: 17, weight: .semibold)
+        let contentMargin: CGFloat = 24
 
-        let hintLabel = NSTextField(labelWithString: "URL 可填写 127.0.0.1 或完整 ws:// 地址；填写完整地址时端口会被忽略。")
-        hintLabel.textColor = .secondaryLabelColor
-        hintLabel.lineBreakMode = .byWordWrapping
-        hintLabel.maximumNumberOfLines = 2
+        // MARK: WebSocket section
+        let wsTitleLabel = NSTextField(labelWithString: "WebSocket")
+        wsTitleLabel.font = NSFont.systemFont(ofSize: 15, weight: .semibold)
+
+        let wsHintLabel = NSTextField(labelWithString: "本地服务地址，可填 IP 或完整 ws:// 地址；填完整地址时端口被忽略。")
+        configureHintLabel(wsHintLabel, maxLines: 2)
 
         hostField.stringValue = settings.host
         hostField.placeholderString = "127.0.0.1 或 ws://127.0.0.1:8765?token=..."
-
         portField.stringValue = settings.port
         portField.placeholderString = "8765"
-
         tokenField.stringValue = settings.token
         tokenField.placeholderString = "可选"
 
-        let saveButton = NSButton(
-            title: "Save",
-            target: self,
-            action: #selector(save)
-        )
+        let wsForm = makeForm(rows: [
+            ("Host", hostField),
+            ("Port", portField),
+            ("Token", tokenField)
+        ])
+
+        // Separator
+        let separator = NSBox()
+        separator.boxType = .separator
+
+        // MARK: Gold Price section
+        let goldTitleLabel = NSTextField(labelWithString: "Gold Price · AllTick")
+        goldTitleLabel.font = NSFont.systemFont(ofSize: 15, weight: .semibold)
+
+        let goldHintLabel = NSTextField(labelWithString: "填入 Token 后通过 WebSocket 实时订阅金价。Symbol 默认 GOLD（贵金属），Token 申请见 alltick.co；留空则不订阅。")
+        configureHintLabel(goldHintLabel, maxLines: 3)
+
+        alltickTokenField.stringValue = settings.alltickToken
+        alltickTokenField.placeholderString = "AllTick Token（必填）"
+        alltickSymbolField.stringValue = settings.alltickSymbol
+        alltickSymbolField.placeholderString = "GOLD"
+        alltickURLField.stringValue = settings.alltickURL
+        alltickURLField.placeholderString = "wss://quote.alltick.co/quote-b-ws-api"
+
+        let goldForm = makeForm(rows: [
+            ("Token", alltickTokenField),
+            ("Symbol", alltickSymbolField),
+            ("URL", alltickURLField)
+        ])
+
+        // MARK: Buttons
+        let saveButton = NSButton(title: "Save", target: self, action: #selector(save))
         saveButton.bezelStyle = .rounded
         saveButton.keyEquivalent = "\r"
-
-        let cancelButton = NSButton(
-            title: "Cancel",
-            target: self,
-            action: #selector(cancel)
-        )
+        let cancelButton = NSButton(title: "Cancel", target: self, action: #selector(cancel))
         cancelButton.bezelStyle = .rounded
 
         let buttonRow = NSStackView(views: [cancelButton, saveButton])
         buttonRow.orientation = .horizontal
         buttonRow.spacing = 8
         buttonRow.alignment = .centerY
-        buttonRow.distribution = .gravityAreas
+        buttonRow.distribution = .fill
+        buttonRow.translatesAutoresizingMaskIntoConstraints = false
 
-        let wsForm = NSGridView(views: [
-            [NSTextField(labelWithString: "URL"), hostField],
-            [NSTextField(labelWithString: "Port"), portField],
-            [NSTextField(labelWithString: "Token"), tokenField]
-        ])
-        wsForm.column(at: 0).xPlacement = .trailing
-        wsForm.column(at: 1).width = 300
-        wsForm.rowSpacing = 10
-        wsForm.columnSpacing = 12
+        // Stack：分组标题、提示、表单为一组；组与组之间用分隔线 + 额外留白区隔。
+        // 通过设置行 priority 让弹性留白优先压缩，保证按钮始终居于底部。
+        let wsGroup = NSStackView(views: [wsTitleLabel, wsHintLabel, wsForm])
+        wsGroup.orientation = .vertical
+        wsGroup.alignment = .leading
+        wsGroup.spacing = 8
 
-        // Separator
-        let separator = NSBox()
-        separator.boxType = .separator
+        let goldGroup = NSStackView(views: [goldTitleLabel, goldHintLabel, goldForm])
+        goldGroup.orientation = .vertical
+        goldGroup.alignment = .leading
+        goldGroup.spacing = 8
 
-        // Gold Price section
-        let goldTitleLabel = NSTextField(labelWithString: "Gold Price (AllTick)")
-        goldTitleLabel.font = NSFont.systemFont(ofSize: 17, weight: .semibold)
+        // 内容区：两组表单 + 分隔线，顶端固定，高度由内容撑开。
+        let contentStack = NSStackView(views: [wsGroup, separator, goldGroup])
+        contentStack.orientation = .vertical
+        contentStack.alignment = .leading
+        contentStack.spacing = 18
+        contentStack.translatesAutoresizingMaskIntoConstraints = false
 
-        let goldHintLabel = NSTextField(labelWithString: "填入 AllTick Token 后通过 WebSocket 实时订阅金价。Symbol 默认 GOLD（贵金属），Token 申请见 alltick.co。Token 留空则不订阅金价。")
-        goldHintLabel.textColor = .secondaryLabelColor
-        goldHintLabel.lineBreakMode = .byWordWrapping
-        goldHintLabel.maximumNumberOfLines = 3
+        separator.translatesAutoresizingMaskIntoConstraints = false
+        wsForm.translatesAutoresizingMaskIntoConstraints = false
+        goldForm.translatesAutoresizingMaskIntoConstraints = false
 
-        alltickTokenField.stringValue = settings.alltickToken
-        alltickTokenField.placeholderString = "AllTick Token（必填）"
-
-        alltickSymbolField.stringValue = settings.alltickSymbol
-        alltickSymbolField.placeholderString = "GOLD"
-
-        alltickURLField.stringValue = settings.alltickURL
-        alltickURLField.placeholderString = "wss://quote.alltick.co/quote-b-ws-api"
-
-        let goldForm = NSGridView(views: [
-            [NSTextField(labelWithString: "Token"), alltickTokenField],
-            [NSTextField(labelWithString: "Symbol"), alltickSymbolField],
-            [NSTextField(labelWithString: "URL"), alltickURLField]
-        ])
-        goldForm.column(at: 0).xPlacement = .trailing
-        goldForm.column(at: 1).width = 300
-        goldForm.rowSpacing = 10
-        goldForm.columnSpacing = 12
-
-        let stack = NSStackView(views: [titleLabel, hintLabel, wsForm, separator, goldTitleLabel, goldHintLabel, goldForm, buttonRow])
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 14
-        stack.translatesAutoresizingMaskIntoConstraints = false
-
-        contentView.addSubview(stack)
+        contentView.addSubview(contentStack)
+        contentView.addSubview(buttonRow)
 
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 20),
-            stack.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -20),
-            stack.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 20),
-            buttonRow.trailingAnchor.constraint(equalTo: stack.trailingAnchor)
+            contentStack.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: contentMargin),
+            contentStack.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -contentMargin),
+            contentStack.topAnchor.constraint(equalTo: contentView.topAnchor, constant: contentMargin),
+
+            separator.widthAnchor.constraint(equalTo: contentStack.widthAnchor),
+            wsForm.widthAnchor.constraint(equalTo: contentStack.widthAnchor),
+            goldForm.widthAnchor.constraint(equalTo: contentStack.widthAnchor),
+
+            buttonRow.leadingAnchor.constraint(greaterThanOrEqualTo: contentView.leadingAnchor, constant: contentMargin),
+            buttonRow.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -contentMargin),
+            buttonRow.topAnchor.constraint(equalTo: contentStack.bottomAnchor, constant: 18),
+            buttonRow.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -contentMargin)
         ])
+    }
+
+    /// 统一的多行提示文字样式：次要色、自动换行、不截断。
+    private func configureHintLabel(_ label: NSTextField, maxLines: Int) {
+        label.font = NSFont.systemFont(ofSize: 11)
+        label.textColor = .secondaryLabelColor
+        label.lineBreakMode = .byWordWrapping
+        label.maximumNumberOfLines = maxLines
+        label.cell?.truncatesLastVisibleLine = false
+        label.cell?.wraps = true
+    }
+
+    /// 构建“左对齐标签 + 右侧输入框”的行式表单。标签列固定宽 64，
+    /// 输入框列填满剩余宽度，行距 8。所有设置项行共用同一套比例。
+    private func makeForm(rows: [(String, NSTextField)]) -> NSGridView {
+        let gridViews: [[NSView]] = rows.map { (title, field) in
+            let label = NSTextField(labelWithString: title)
+            label.alignment = .left
+            label.textColor = .labelColor
+            return [label, field]
+        }
+        let form = NSGridView(views: gridViews)
+        form.column(at: 0).width = 64
+        form.column(at: 0).xPlacement = .leading
+        form.column(at: 1).xPlacement = .fill
+        form.rowSpacing = 8
+        form.columnSpacing = 10
+        return form
     }
 
     @objc private func save() {
@@ -298,6 +525,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     private let connectionItem = NSMenuItem(title: "Connecting", action: nil, keyEquivalent: "")
     private var settings = AppSettings.load()
     private var settingsWindowController: SettingsWindowController?
+    private var logsWindowController: LogsWindowController?
     private var webSocketTask: URLSessionWebSocketTask?
     private lazy var urlSession = URLSession(configuration: .default)
 
@@ -306,16 +534,28 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     private var goldHeartbeatTimer: Timer?
     private var goldReconnectAttempts = 0
     private var goldSeqID = 0
+    /// 连接代际号：每次 connectGold 自增，receive/send 回调据此判断自己是否已被取代。
+    /// 自动重连是异步的，手动重连/设置变更可能在其间发生，靠它杜绝并发连接风暴。
+    private var goldGeneration = 0
+    /// 已调度但尚未触发的自动重连；手动 disconnect / 新一轮 connect 时取消之。
+    private var goldPendingReconnect: DispatchWorkItem?
 
     private var lastGoldPrice: Double?
     private var lastProfitText: String?
     private var lastProfitColor: NSColor = .labelColor
+    private var profitConnected = false
+
+    /// profit WS 是否启用（配置出合法 URL 即视为启用，决定状态栏 profit 位是否占位 "--"）。
+    private var profitWebServiceActive: Bool {
+        settings.webSocketURL != nil
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         setupMainMenu()
         configureMenu()
         refreshStatusDisplay()
+        Logger.shared.info("ProfitBar 启动")
         connect()
         connectGold()
     }
@@ -350,7 +590,9 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        Logger.shared.info("ProfitBar 退出")
         webSocketTask?.cancel(with: .goingAway, reason: nil)
+        cancelGoldPendingReconnect()
         disconnectGold()
     }
 
@@ -369,6 +611,13 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
                 title: "Settings...",
                 action: #selector(showSettings),
                 keyEquivalent: ","
+            )
+        )
+        menu.addItem(
+            NSMenuItem(
+                title: "Logs...",
+                action: #selector(showLogs),
+                keyEquivalent: "l"
             )
         )
         menu.addItem(
@@ -392,6 +641,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         if settingsWindowController == nil {
             settingsWindowController = SettingsWindowController(settings: settings) { [weak self] newSettings in
                 self?.settings = newSettings
+                Logger.shared.info("设置已保存，正在重连")
                 self?.connect()
                 self?.connectGold()
             }
@@ -403,8 +653,19 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true)
     }
 
+    @objc private func showLogs() {
+        if logsWindowController == nil {
+            logsWindowController = LogsWindowController()
+        }
+        logsWindowController?.showWindow(nil)
+        logsWindowController?.window?.center()
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
     @objc private func reconnect() {
+        Logger.shared.info("手动重连 profit 与金价")
         connect()
+        connectGold()
     }
 
     @objc private func quit() {
@@ -415,13 +676,16 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         webSocketTask?.cancel(with: .goingAway, reason: nil)
         connectionItem.title = "Connecting"
         lastProfitText = nil
+        profitConnected = false
         refreshStatusDisplay()
 
         guard let url = settings.webSocketURL else {
             connectionItem.title = "Invalid URL"
+            Logger.shared.error("Profit 连接失败：无效 URL")
             return
         }
 
+        Logger.shared.info("Profit 连接中: \(url.absoluteString)")
         let task = urlSession.webSocketTask(with: url)
         webSocketTask = task
         task.resume()
@@ -441,13 +705,19 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
 
                 switch result {
                 case .success(let message):
+                    if !self.profitConnected {
+                        self.profitConnected = true
+                        Logger.shared.info("Profit 已连接")
+                    }
                     self.connectionItem.title = "Connected"
                     self.handle(message)
                     self.receiveNextMessage(from: task)
-                case .failure:
+                case .failure(let error):
                     self.connectionItem.title = "Disconnected"
                     self.lastProfitText = nil
+                    self.profitConnected = false
                     self.refreshStatusDisplay()
+                    Logger.shared.warn("Profit 连接断开: \(error.localizedDescription)")
                 }
             }
         }
@@ -469,6 +739,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
             let data,
             let profitMessage = try? JSONDecoder().decode(ProfitMessage.self, from: data)
         else {
+            Logger.shared.warn("Profit 消息解析失败")
             return
         }
 
@@ -483,13 +754,21 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let button = statusItem.button else { return }
         let result = NSMutableAttributedString()
 
-        if let gold = lastGoldPrice {
-            let goldStr = String(format: "%.2f", gold)
-            result.append(NSAttributedString(string: "XAU \(goldStr)", attributes: [
+        // 金价位：有报价显示数值，连接中/未拿到时用 "XAU --" 占位（前提是金价订阅已启用，
+        // 即 alltickWebSocketURL 非空——token 被清空时这才整段不显示）。
+        let goldEnabled = settings.alltickWebSocketURL != nil
+        if goldEnabled {
+            let goldStr: String
+            if let gold = lastGoldPrice {
+                goldStr = "XAU \(String(format: "%.2f", gold))"
+            } else {
+                goldStr = "XAU --"
+            }
+            result.append(NSAttributedString(string: goldStr, attributes: [
                 .foregroundColor: NSColor.labelColor,
                 .font: NSFont.monospacedDigitSystemFont(ofSize: 14, weight: .semibold)
             ]))
-            if lastProfitText != nil {
+            if lastProfitText != nil || profitWebServiceActive {
                 result.append(NSAttributedString(string: "  ·  ", attributes: [
                     .foregroundColor: NSColor.secondaryLabelColor,
                     .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
@@ -497,12 +776,13 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
+        // profit 位：有盈亏显示带色数值，连接中/未拿到时用 "--" 占位。
         if let profit = lastProfitText {
             result.append(NSAttributedString(string: profit, attributes: [
                 .foregroundColor: lastProfitColor,
                 .font: NSFont.monospacedDigitSystemFont(ofSize: 14, weight: .semibold)
             ]))
-        } else if lastGoldPrice == nil {
+        } else if profitWebServiceActive {
             result.append(NSAttributedString(string: "--", attributes: [
                 .foregroundColor: NSColor.secondaryLabelColor,
                 .font: NSFont.monospacedDigitSystemFont(ofSize: 14, weight: .semibold)
@@ -515,22 +795,32 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - AllTick gold price (independent WebSocket)
 
     /// 建立独立的 AllTick WebSocket 连接并订阅金价。token 留空则不订阅。
+    /// 每次（重新）连接自增代际号：旧 task 的 in-flight 回调据此识别自己已作废。
     private func connectGold() {
+        cancelGoldPendingReconnect()
         disconnectGold()
+        goldGeneration += 1
+        let generation = goldGeneration
+
+        let symbol = settings.alltickSymbol.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? AppSettings.defaults.alltickSymbol
+            : settings.alltickSymbol
 
         guard let url = settings.alltickWebSocketURL else {
             lastGoldPrice = nil
             refreshStatusDisplay()
+            Logger.shared.info("金价未订阅（AllTick Token 为空）")
             return
         }
 
+        Logger.shared.info("AllTick 连接中（symbol: \(symbol)）")
         let task = urlSession.webSocketTask(with: url)
         goldSocketTask = task
         goldReconnectAttempts = 0
         task.resume()
-        sendGoldSubscribe()
-        startGoldHeartbeat()
-        receiveGoldMessage()
+        sendGoldSubscribe(generation: generation)
+        startGoldHeartbeat(generation: generation)
+        receiveGoldMessage(generation: generation)
     }
 
     private func disconnectGold() {
@@ -540,9 +830,16 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         goldSocketTask = nil
     }
 
+    /// 取消尚未触发的自动重连（手动重连 / 设置变更 / 退出时调用，防止旧重连再次建连）。
+    private func cancelGoldPendingReconnect() {
+        goldPendingReconnect?.cancel()
+        goldPendingReconnect = nil
+    }
+
     /// 发送订阅最新成交价请求 (cmd_id 22004) 与心跳请求 (cmd_id 22000) 共用本编码路径。
-    private func sendGoldEnvelope(cmdID: Int, tracePrefix: String, data: Data) {
-        guard let task = goldSocketTask else { return }
+    /// 仅当发送时所在代际仍为当前代际、且非我方主动取消时，失败才触发自动重连。
+    private func sendGoldEnvelope(cmdID: Int, tracePrefix: String, data: Data, generation: Int) {
+        guard let task = goldSocketTask, generation == goldGeneration else { return }
         goldSeqID += 1
         let envelope: [String: Any] = [
             "cmd_id": cmdID,
@@ -553,48 +850,62 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let payload = try? JSONSerialization.data(withJSONObject: envelope),
               let text = String(data: payload, encoding: .utf8) else { return }
         task.send(.string(text)) { [weak self] error in
-            if error != nil {
-                Task { @MainActor [weak self] in self?.scheduleGoldReconnect() }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                guard generation == self.goldGeneration else { return } // 已被新连接取代，丢弃
+                if let error {
+                    // 取消是主动重连/断开导致的，属正常流程，不重连也不记错。
+                    let nsError = error as NSError
+                    if nsError.code == NSURLErrorCancelled {
+                        return
+                    }
+                    Logger.shared.error("AllTick 发送失败: \(error.localizedDescription)")
+                    self.scheduleGoldReconnect()
+                }
             }
         }
     }
 
-    private func sendGoldSubscribe() {
+    private func sendGoldSubscribe(generation: Int) {
         let symbol = settings.alltickSymbol.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? AppSettings.defaults.alltickSymbol
             : settings.alltickSymbol
         let body = AllTickSubscribeData(symbol_list: [AllTickSymbol(code: symbol)])
         guard let data = try? JSONEncoder().encode(body) else { return }
-        sendGoldEnvelope(cmdID: 22004, tracePrefix: "gold", data: data)
+        sendGoldEnvelope(cmdID: 22004, tracePrefix: "gold", data: data, generation: generation)
     }
 
-    private func startGoldHeartbeat() {
+    private func startGoldHeartbeat(generation: Int) {
         goldHeartbeatTimer?.invalidate()
         let timer = Timer(timeInterval: 10, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in self?.sendGoldHeartbeat() }
+            Task { @MainActor [weak self] in self?.sendGoldHeartbeat(generation: generation) }
         }
         // Run-loop common mode keeps the heartbeat firing while the settings window / menu has the run loop.
         RunLoop.main.add(timer, forMode: .common)
         goldHeartbeatTimer = timer
     }
 
-    private func sendGoldHeartbeat() {
+    private func sendGoldHeartbeat(generation: Int) {
+        guard generation == goldGeneration else { return } // 旧代际的心跳不再发送
         guard let data = "{}".data(using: .utf8) else { return }
-        sendGoldEnvelope(cmdID: 22000, tracePrefix: "heart", data: data)
+        sendGoldEnvelope(cmdID: 22000, tracePrefix: "heart", data: data, generation: generation)
     }
 
-    private func receiveGoldMessage() {
-        guard let task = goldSocketTask else { return }
+    private func receiveGoldMessage(generation: Int) {
+        guard let task = goldSocketTask, generation == goldGeneration else { return }
         task.receive { [weak self, weak task] result in
             Task { @MainActor in
                 guard let self else { return }
-                guard let task, self.goldSocketTask === task else { return }
+                guard let task, self.goldSocketTask === task, generation == self.goldGeneration else { return }
 
                 switch result {
                 case .success(let message):
                     self.handleGold(message)
-                    self.receiveGoldMessage()
-                case .failure:
+                    self.receiveGoldMessage(generation: generation)
+                case .failure(let error):
+                    let nsError = error as NSError
+                    if nsError.code == NSURLErrorCancelled { return } // 主动关闭，不重连
+                    Logger.shared.warn("AllTick 连接断开: \(error.localizedDescription)")
                     self.scheduleGoldReconnect()
                 }
             }
@@ -610,17 +921,30 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         guard let data else { return }
 
-        // 22998 实时 tick 推送：data.price 为字符串报价。其余应答 (22001/22005) 忽略。
-        guard let env = try? JSONDecoder().decode(AllTickEnvelope<AllTickTickData>.self, from: data),
-              env.cmd_id == 22998,
-              let priceStr = env.data?.price,
-              let price = Double(priceStr) else { return }
+        // 优先解 envelope：拿到 cmd_id 是判别“推送 vs 应答”的依据。
+        guard let env = try? JSONDecoder().decode(AllTickEnvelope<AllTickTickData>.self, from: data) else {
+            Logger.shared.warn("AllTick 推送解析失败（非 JSON）")
+            return
+        }
+        guard env.cmd_id == 22998 else { return } // 心跳应答 22001 / 订阅应答 22005 等静默忽略
+
+        guard let priceStr = env.data?.price, let price = Double(priceStr) else {
+            Logger.shared.warn("AllTick 推送解析失败（price 缺失或非数字）")
+            return
+        }
+
+        let isFirstQuote = lastGoldPrice == nil
         lastGoldPrice = price
         refreshStatusDisplay()
+        if isFirstQuote {
+            Logger.shared.info("金价首条报价: \(String(format: "%.2f", price))")
+        }
     }
 
-    /// 指数退避重连，上限 30 秒；重连成功后自动重订阅并发心跳。
+    /// 指数退避重连，上限 30 秒；重连由可取消的 DispatchWorkItem 调度，
+    /// 触发前若已有更新的 connect 发生（代际号变化），本次重连自动作废，杜绝并发连接风暴。
     private func scheduleGoldReconnect() {
+        cancelGoldPendingReconnect() // 丢弃尚未触发的旧重连，只保留最新一次
         disconnectGold()
         lastGoldPrice = nil
         refreshStatusDisplay()
@@ -628,9 +952,16 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         guard settings.alltickWebSocketURL != nil else { return } // token 被清空则不再重连
         let delay = min(pow(2.0, Double(goldReconnectAttempts)), 30.0)
         goldReconnectAttempts += 1
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-            self?.connectGold()
+        Logger.shared.warn("AllTick 将在 \(Int(delay))s 后第 \(goldReconnectAttempts) 次重连")
+
+        let scheduledGeneration = goldGeneration
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            guard self.goldGeneration == scheduledGeneration else { return } // 期间发生过手动重连/设置变更，放弃
+            self.connectGold()
         }
+        goldPendingReconnect = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 }
 
